@@ -17,6 +17,10 @@ export interface TradingWallet {
   connected: boolean
   isDemo: boolean
   signTransaction: ((tx: Transaction) => Promise<Transaction>) | undefined
+  // ed25519 signature over raw bytes, used to authorise server-run actions that
+  // aren't transactions (closing a market). undefined for the burner, which has
+  // no message-signing path — those flows need a real wallet.
+  signMessage: ((message: Uint8Array) => Promise<Uint8Array>) | undefined
   connect: () => void
   disconnect: (() => void) | undefined
   reset: (() => void) | null
@@ -53,6 +57,7 @@ export function useTradingWallet(): TradingWallet {
       connected: burnerPublicKey !== null,
       isDemo: true,
       signTransaction: burnerSign,
+      signMessage: undefined,
       connect: startBurner,
       disconnect: undefined, // demo uses reset (regenerate burner) instead
       reset: () => { resetBurner() },
@@ -64,6 +69,7 @@ export function useTradingWallet(): TradingWallet {
     connected: adapter.connected,
     isDemo: false,
     signTransaction: adapter.signTransaction,
+    signMessage: adapter.signMessage,
     connect: () => setVisible(true),
     disconnect: () => { void adapter.disconnect() },
     reset: null,
