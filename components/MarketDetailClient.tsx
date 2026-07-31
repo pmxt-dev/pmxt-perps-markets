@@ -437,6 +437,7 @@ export default function MarketDetailClient({ id }: { id: string }) {
           </div>
           {chainSymbol && <MarketMeta chainSymbol={chainSymbol} />}
           {chainSymbol && <CreatorFees chainSymbol={chainSymbol} />}
+          {chainSymbol && <CloseMarket chainSymbol={chainSymbol} />}
         </div>
       </div>
     </div>
@@ -636,6 +637,197 @@ function CreatorFees({ chainSymbol }: { chainSymbol: string }) {
         </button>
         <p className="text-[10px] text-muted text-center">
           {msg ?? 'pays the creator + protocol their split, straight to their wallets'}
+        </p>
+      </div>
+    </div>
+  )
+}
+
+interface CloseInfo {
+  symbol: string
+  creator: string | null
+  oraclePrice: number
+  openInterest: number
+  feesAccruedUsd: number
+  forceClose: boolean
+  closeable: boolean
+  job: { id: string; state: CloseState } | null
+}
+
+type CloseState = 'queued' | 'running' | 'done' | 'failed'
+
+interface CloseJob {
+  state: CloseState
+  settlementPrice: number | null
+  steps: string[]
+  error: string | null
+}
+
+// The exact bytes the server verifies — must stay byte-identical to
+// closeMessage() in hayek/scripts/close_market.ts.
+function closeMessage(symbol: string, ts: number) {
+  return [
+    'PMXT: close market',
+    `symbol: ${symbol}`,
+    `ts: ${ts}`,
+    'This expires the market at the current oracle price, force-closes all open',
+    'positions, pays out fees, and returns your seed and rent.',
+  ].join('\n')
+}
+
+// Creator-only shutdown. The creator can't run this on-chain themselves — the
+// expiry instructions need the gate authority — so they sign a message and the
+// server runs expire -> resolve -> distribute -> close_market. The settlement
+// price is the server's live oracle read, never anything sent from here.
+function CloseMarket({ chainSymbol }: { chainSymbol: string }) {
+  const { publicKey, signMessage } = useTradingWallet()
+  const [info, setInfo] = useState<CloseInfo | null>(null)
+  const [jobId, setJobId] = useState<string | null>(null)
+  const [job, setJob] = useState<CloseJob | null>(null)
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<string | null>(null)
+
+  const load = () =>
+    fetch(`/api/close-info?symbol=${encodeURIComponent(chainSymbol)}`)
+      .then(r => r.json())
+      .then((d: CloseInfo) => {
+        if (typeof d.oraclePrice === 'number') setInfo(d)
+        // resume polling a close someone already started (another tab, a reload)
+        if (d.job && !jobId) setJobId(d.job.id)
+      })
+      .catch(() => {})
+
+  useEffect(() => {
+    load()
+    const iv = setInterval(load, 20_000)
+    return () => clearInterval(iv)
+  }, [chainSymbol])
+
+  // poll the job while it runs; the crank takes a while on a busy market
+  useEffect(() => {
+    if (!jobId) return
+    let stop = false
+    const tick = async () => {
+      try {
+        const r = await fetch(`/api/close-status?jobId=${encodeURIComponent(jobId)}`)
+        const d: CloseJob = await r.json()
+        if (stop || !r.ok) return
+        setJob(d)
+        if (d.state === 'done' || d.state === 'failed') {
+          setBusy(false)
+          load()
+          window.dispatchEvent(new Event('pmxt:trade'))
+          return
+        }
+      } catch { /* keep polling — a blip shouldn't kill progress display */ }
+      if (!stop) setTimeout(tick, 3_000)
+    }
+    void tick()
+    return () => { stop = true }
+  }, [jobId])
+
+  // only the market's creator sees this card
+  if (!info || !info.creator || publicKey?.toBase58() !== info.creator) return null
+
+  const start = async () => {
+    if (!publicKey || !signMessage) {
+      setMsg('✗ connect a wallet that can sign messages')
+      return
+    }
+    setBusy(true)
+    setMsg(null)
+    try {
+      const ts = Date.now()
+      const sig = await signMessage(new TextEncoder().encode(closeMessage(chainSymbol, ts)))
+      const r = await fetch('/api/close', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: chainSymbol,
+          owner: publicKey.toBase58(),
+          ts,
+          signature: bytesToB64(sig),
+        }),
+      })
+      const d = await r.json()
+      if (!r.ok) throw new Error(apiError(d, 'close failed'))
+      setJobId(d.jobId)
+      setConfirming(false)
+    } catch (e: unknown) {
+      setBusy(false)
+      setMsg(`✗ ${e instanceof Error ? e.message : 'close failed'}`)
+    }
+  }
+
+  const done = job?.state === 'done'
+  const failed = job?.state === 'failed'
+  const running = busy || job?.state === 'queued' || job?.state === 'running'
+
+  return (
+    <div className="border border-border rounded-xl bg-panel overflow-hidden font-mono">
+      <div className="px-4 py-3 border-b border-border text-xs text-muted uppercase tracking-widest">
+        // close market · your market
+      </div>
+      <div className="p-4 flex flex-col gap-3 text-xs">
+        <div className="flex justify-between">
+          <span className="text-muted">settles at oracle</span>
+          <span className="text-text">${fmtPrice(info.oraclePrice)}</span>
+        </div>
+        <div className="flex justify-between">
+          <span className="text-muted">open interest</span>
+          <span className="text-text">{info.openInterest}</span>
+        </div>
+        <div className="flex justify-between">
+          <span className="text-muted">fees to pay out</span>
+          <span className="text-yes text-sm">${fmtPrice(info.feesAccruedUsd)}</span>
+        </div>
+
+        {job && job.steps.length > 0 && (
+          <div className="rounded-lg bg-black/20 p-2 max-h-28 overflow-y-auto flex flex-col gap-1">
+            {job.steps.map((s, i) => (
+              <div key={i} className="text-[10px] text-muted leading-snug">{s}</div>
+            ))}
+          </div>
+        )}
+
+        {done ? (
+          <p className="text-[11px] text-yes text-center">✓ market closed · seed and rent returned to your wallet</p>
+        ) : confirming ? (
+          <div className="flex flex-col gap-2">
+            <p className="text-[10px] text-no text-center leading-snug">
+              this force-closes all {info.openInterest} open contracts at ${fmtPrice(info.oraclePrice)} and
+              permanently removes the market. it cannot be undone.
+            </p>
+            <div className="flex gap-2">
+              <button
+                onClick={() => setConfirming(false)}
+                disabled={running}
+                className="flex-1 rounded-xl border border-border px-3 py-2.5 text-sm font-bold text-text transition-all active:translate-y-[2px] disabled:opacity-40"
+              >
+                CANCEL
+              </button>
+              <button
+                onClick={start}
+                disabled={running}
+                className="flex-1 rounded-xl bg-no/90 hover:bg-no px-3 py-2.5 text-sm font-bold text-black shadow-[0_3px_0_rgba(0,0,0,0.4)] transition-all active:translate-y-[2px] active:shadow-none disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {running ? 'closing…' : 'CONFIRM CLOSE'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            onClick={() => setConfirming(true)}
+            disabled={running || !info.closeable}
+            className="w-full rounded-xl border border-no/60 hover:bg-no/10 px-3 py-2.5 text-sm font-bold text-no transition-all active:translate-y-[2px] disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {running ? 'closing…' : 'CLOSE MARKET'}
+          </button>
+        )}
+
+        <p className="text-[10px] text-muted text-center">
+          {msg ?? (failed ? `✗ ${job?.error ?? 'close failed'}` : 'settles every position at the oracle price, pays out fees, returns your seed and rent')}
         </p>
       </div>
     </div>
